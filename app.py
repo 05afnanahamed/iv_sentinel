@@ -23,15 +23,25 @@ NAIVE_LOSS_THRESHOLD_PCT = 20.0
 SOIL_DEBOUNCE_COUNT = int(os.getenv("SOIL_DEBOUNCE", "1"))
 ALERT_COOLDOWN = int(os.getenv("ALERT_COOLDOWN", "0"))
 
-TEL_HDR = ["ts", "seq", "st", "gate", "conf", "p_mw", "loss_pct", "ref_r", "ldr_r", "tp_c",
-           "ta_c", "rh", "dm_c", "mis_pct", "ver", "source"]
-AUD_HDR = ["ts", "ticket_id", "event", "pb_mw", "pa_mw", "recovery_pct", "result", "note", "source"]
+PANEL_DROP_V = 0.50
+LDR_SHADE_V = 0.60
+LDR_BLACKOUT_V = 0.35
+HIGH_TEMP_C = 32.5
+
+TEL_HDR = [
+    "ts", "seq", "st", "gate", "conf", "p_mw", "loss_pct", "ref_r", "ldr_r",
+    "tp_c", "ta_c", "rh", "dm_c", "mis_pct", "ver", "source",
+]
+AUD_HDR = [
+    "ts", "ticket_id", "event", "pb_mw", "pa_mw", "recovery_pct", "result", "note", "source",
+]
 
 ALERT_TEXT = {
     "HEALTHY": ("info", "Panel healthy. No maintenance required."),
     "SOILING_SUSPECTED": ("warning", "Dust suspected on the panel. A dry wipe is allowed."),
     "DEW_RISK_HOLD": ("warning", "Condensation risk. Wait until the panel dries before wiping."),
     "SHADE_DETECTED": ("critical", "Shadow over the panel. Do NOT clean; remove the obstruction."),
+    "PROLONGED_SHADE": ("critical", "Prolonged shade/blackout detected. Check obstruction and irradiance."),
     "SERIES_RESISTANCE": ("critical", "Electrical contact fault suspected. Do NOT clean; inspect connectors and wiring."),
     "WIRING_OR_LOAD_FAULT": ("critical", "Wiring or load fault suspected. Do NOT clean; inspect wiring and load."),
     "UNCERTAIN": ("critical", "Measurement unstable. Re-scan before taking any action."),
@@ -42,6 +52,7 @@ REPLAY_ADV = {
     "SOILING_SUSPECTED": "Dust layer suspected. Dry wipe allowed.",
     "DEW_RISK_HOLD": "Condensation risk. Pause dry wipe until panel dries.",
     "SHADE_DETECTED": "Shadow/low light detected. Do NOT clean.",
+    "PROLONGED_SHADE": "Prolonged shade/blackout detected. Inspect panel illumination.",
     "SERIES_RESISTANCE": "Electrical contact fault suspected. Inspect wiring.",
     "WIRING_OR_LOAD_FAULT": "Wiring or load fault. Inspect before cleaning.",
     "UNCERTAIN": "Unstable sweep. Re-scan before taking action.",
@@ -98,14 +109,28 @@ def init_csvs():
 
 def log_curve(c):
     with open(CURVES_JSONL, "a") as f:
-        f.write(json.dumps({**c, "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
-                           separators=(",", ":")) + "\n")
+        f.write(
+            json.dumps(
+                {**c, "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
+                separators=(",", ":"),
+            )
+            + "\n"
+        )
 
 
 def log_audit(ticket_id, event, pb=0, pa=0, rec=0.0, result="", note="", source="real"):
     ts = datetime.now().strftime("%H:%M:%S")
-    row = {"ts": ts, "ticket_id": ticket_id, "event": event, "pb_mw": pb, "pa_mw": pa,
-           "recovery_pct": rec, "result": result, "note": note, "source": source}
+    row = {
+        "ts": ts,
+        "ticket_id": ticket_id,
+        "event": event,
+        "pb_mw": pb,
+        "pa_mw": pa,
+        "recovery_pct": rec,
+        "result": result,
+        "note": note,
+        "source": source,
+    }
     state["history"].insert(0, row)
     state["history"] = state["history"][:30]
     if source != "replay":
@@ -118,7 +143,49 @@ def raise_alert(st, gate, source):
         return
     level, msg = ALERT_TEXT.get(st, ("warning", "State changed."))
     text = "%s%s [%s]: %s" % ("[MOCK] " if source == "mock" else "", st, gate, msg)
-    threading.Thread(target=alerter.send, args=(level, text), kwargs={"key": st}, daemon=True).start()
+    threading.Thread(
+        target=alerter.send,
+        args=(level, text),
+        kwargs={"key": st},
+        daemon=True,
+    ).start()
+
+
+def build_active_alerts(data: dict) -> list:
+    if not isinstance(data, dict):
+        return []
+    alerts = dict(data.get("alerts") or {})
+    panel_v = data.get("panel_voltage_V", data.get("panel_v"))
+    ldr_v = data.get("ldr_voltage_V", data.get("ldr_v"))
+    temp_c = data.get("tp_c", data.get("panel_temperature_C"))
+    st = data.get("st", "")
+
+    panel_drop = bool(alerts.get("panel_drop_detected")) or (
+        isinstance(panel_v, (int, float)) and panel_v < PANEL_DROP_V
+    )
+    blackout = bool(alerts.get("blackout_detected")) or (
+        isinstance(ldr_v, (int, float)) and ldr_v <= LDR_BLACKOUT_V
+    )
+    ldr_shade = (
+        bool(alerts.get("ldr_shade_detected"))
+        or blackout
+        or (isinstance(ldr_v, (int, float)) and ldr_v < LDR_SHADE_V)
+        or st in ("SHADE_DETECTED", "PROLONGED_SHADE")
+    )
+    high_temp = bool(alerts.get("high_temp_detected")) or (
+        isinstance(temp_c, (int, float)) and temp_c > HIGH_TEMP_C
+    )
+
+    out = []
+    if panel_drop:
+        out.append({"code": "PANEL_DROP", "label": "PANEL DROP DETECTED (3s BEEP)", "tone": "crit"})
+    if blackout:
+        out.append({"code": "BLACKOUT", "label": "BLACKOUT DETECTED (LDR)", "tone": "crit"})
+    elif ldr_shade:
+        out.append({"code": "LDR_SHADE", "label": "LDR SHADE DETECTED", "tone": "warn"})
+    if high_temp:
+        out.append({"code": "HIGH_TEMP", "label": "HIGH TEMP DETECTED (>32.5C)", "tone": "warn"})
+    return out
 
 
 def handle_status(data, source=None):
@@ -128,6 +195,7 @@ def handle_status(data, source=None):
     data["source"] = source
     auto = state["automation"]
     prev_st = state["status"]["st"] if state["status"] else None
+    data["active_alerts"] = build_active_alerts(data)
     state["status"] = data
     st = data.get("st", "UNCERTAIN")
     gate = data.get("gate", "REFUSE")
@@ -136,10 +204,22 @@ def handle_status(data, source=None):
     if source != "replay":
         with open(TELEMETRY_CSV, "a", newline="") as f:
             csv.writer(f).writerow([
-                datetime.now().strftime("%Y-%m-%d %H:%M:%S"), data.get("seq"), st, gate,
-                data.get("conf"), data.get("p_mw"), loss, data.get("ref_r"), data.get("ldr_r"),
-                data.get("tp_c"), data.get("ta_c"), data.get("rh"), data.get("dm_c"),
-                data.get("mis_pct"), data.get("ver"), source
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                data.get("seq"),
+                st,
+                gate,
+                data.get("conf"),
+                data.get("p_mw"),
+                loss,
+                data.get("ref_r"),
+                data.get("ldr_r"),
+                data.get("tp_c"),
+                data.get("ta_c"),
+                data.get("rh"),
+                data.get("dm_c"),
+                data.get("mis_pct"),
+                data.get("ver"),
+                source,
             ])
 
     expected_30s = int(data.get("up_s") or 0) // 30 + 1
@@ -161,8 +241,12 @@ def handle_status(data, source=None):
         if auto["soil_streak"] >= SOIL_DEBOUNCE_COUNT and state["active_ticket"] is None:
             tid = "T-%04d" % (int(time.time()) % 10000)
             pb = int(data.get("pb_mw") or data.get("p_mw") or 0)
-            state["active_ticket"] = {"id": tid, "pb_mw": pb, "ref_before": data.get("ref_r", 1.0),
-                                      "opened_at": datetime.now().strftime("%H:%M:%S")}
+            state["active_ticket"] = {
+                "id": tid,
+                "pb_mw": pb,
+                "ref_before": data.get("ref_r", 1.0),
+                "opened_at": datetime.now().strftime("%H:%M:%S"),
+            }
             if state["curves"]["cur"]:
                 state["curves"]["before"] = state["curves"]["cur"]
             state["curves"]["after"] = None
@@ -184,8 +268,16 @@ def handle_status(data, source=None):
         res = "MAINTENANCE_VERIFIED" if data["ver"] else "NO_VERIFIED_IMPROVEMENT"
         if state["curves"]["after"] is None and state["curves"]["cur"]:
             state["curves"]["after"] = state["curves"]["cur"]
-        log_audit(t["id"], "AUTO_CLOSE", pb=pb, pa=pa, rec=rec, result=res,
-                  note=data.get("adv", ""), source=source)
+        log_audit(
+            t["id"],
+            "AUTO_CLOSE",
+            pb=pb,
+            pa=pa,
+            rec=rec,
+            result=res,
+            note=data.get("adv", ""),
+            source=source,
+        )
         auto["last_event"] = "%s: %s (%+.1f%%)" % (t["id"], res, rec)
         state["active_ticket"] = None
 
@@ -247,15 +339,28 @@ def replay_worker():
                 dt = t0 or datetime.now()
             t0 = t0 or dt
             v = row.get("ver")
-            d = {"id": "IV01", "seq": int(_num(row.get("seq"))), "up_s": int((dt - t0).total_seconds()),
-                 "st": row.get("st", "UNCERTAIN"), "gate": row.get("gate", "REFUSE"),
-                 "conf": _num(row.get("conf")), "p_mw": _num(row.get("p_mw")),
-                 "loss_pct": _num(row.get("loss_pct")), "ref_r": _num(row.get("ref_r")),
-                 "ldr_r": _num(row.get("ldr_r")), "tp_c": _num(row.get("tp_c")),
-                 "ta_c": _num(row.get("ta_c")), "rh": _num(row.get("rh")),
-                 "dm_c": _num(row.get("dm_c")), "mis_pct": _num(row.get("mis_pct")),
-                 "pb_mw": 0, "pa_mw": 0, "ver": None if v in (None, "", "None") else v == "True",
-                 "msg_n": n, "adv": REPLAY_ADV.get(row.get("st"), "")}
+            d = {
+                "id": "IV01",
+                "seq": int(_num(row.get("seq"))),
+                "up_s": int((dt - t0).total_seconds()),
+                "st": row.get("st", "UNCERTAIN"),
+                "gate": row.get("gate", "REFUSE"),
+                "conf": _num(row.get("conf")),
+                "p_mw": _num(row.get("p_mw")),
+                "loss_pct": _num(row.get("loss_pct")),
+                "ref_r": _num(row.get("ref_r")),
+                "ldr_r": _num(row.get("ldr_r")),
+                "tp_c": _num(row.get("tp_c")),
+                "ta_c": _num(row.get("ta_c")),
+                "rh": _num(row.get("rh")),
+                "dm_c": _num(row.get("dm_c")),
+                "mis_pct": _num(row.get("mis_pct")),
+                "pb_mw": 0,
+                "pa_mw": 0,
+                "ver": None if v in (None, "", "None") else v == "True",
+                "msg_n": n,
+                "adv": REPLAY_ADV.get(row.get("st"), ""),
+            }
             with lock:
                 handle_status(d, "replay")
             if replay_stop.wait(2):
@@ -300,8 +405,15 @@ def on_message(client, userdata, msg):
 @app.route("/api/state")
 def api_state():
     with lock:
-        out = dict(state)
+        out = {
+            "status": state["status"],
+            "curves": state["curves"],
+            "active_ticket": state["active_ticket"],
+            "history": state["history"],
+            "automation": dict(state["automation"]),
+        }
     out["alerts"] = db.alerts(5)
+    out["active_alerts"] = build_active_alerts(out["status"] or {})
     return jsonify(out)
 
 
@@ -342,129 +454,224 @@ def api_export(which):
 INDEX_HTML = r"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>IV-Sentinel</title><style>
+:root{--bg:#060913;--panel:#0e1525;--panel2:#131d33;--line:#1e293b;--txt:#f8fafc;--mut:#94a3b8;--acc:#38bdf8;--ok:#16a34a;--warn:#d97706;--crit:#dc2626}
 *{box-sizing:border-box}
-body{font-family:sans-serif;background:#111;color:#eee;margin:0;padding:10px;max-width:640px;margin:auto}
-.card{background:#1e1e1e;border-radius:10px;padding:12px;margin-bottom:10px}
-h2{margin:8px 0 4px;font-size:24px}
-.badge{display:inline-block;padding:2px 9px;border-radius:10px;font-size:12px;font-weight:bold;background:#6b7280;color:#fff;margin-right:4px}
-.badge.real{background:#14532d}
-.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
-.m{background:#1e1e1e;border-radius:10px;padding:8px;text-align:center}
-.m b{display:block;font-size:18px}.m span{font-size:11px;color:#9ca3af}
-button{padding:12px;border:0;border-radius:8px;font-weight:bold;margin:4px 4px 0 0;background:#0ea5e9;color:#fff;font-size:14px}
+body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:radial-gradient(circle at 50% -10%,#172a4d 0%,var(--bg) 58%);color:var(--txt);margin:0;padding:12px;min-height:100vh}
+.wrap{max-width:740px;margin:0 auto}
+.topbar{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;font-size:12px;color:var(--mut)}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--crit);margin-right:6px;vertical-align:middle;box-shadow:0 0 8px currentColor}
+.card{background:linear-gradient(180deg,rgba(16,24,42,.95),rgba(11,17,30,.96));border:1px solid var(--line);border-radius:16px;padding:14px;margin-bottom:10px;box-shadow:0 12px 28px rgba(0,0,0,.35)}
+.hero{border-left:5px solid var(--acc)}
+.hero h2{margin:8px 0 4px;font-size:24px;letter-spacing:.4px}
+.badges{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.badge{padding:3px 10px;border-radius:999px;font-size:11px;font-weight:700;background:#334155;color:#fff;text-transform:uppercase}
+.badge.real{background:#14532d;color:#86efac}
+.alertbar{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.pill{padding:5px 10px;border-radius:9px;font-size:12px;font-weight:700;border:1px solid transparent}
+.pill.warn{background:rgba(217,119,6,.2);border-color:#f59e0b;color:#fde68a}
+.pill.crit{background:rgba(220,38,38,.24);border-color:#f87171;color:#fecaca}
+.pill.ok{background:rgba(22,163,74,.18);border-color:#4ade80;color:#bbf7d0}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:10px}
+@media(max-width:520px){.grid{grid-template-columns:repeat(2,1fr)}}
+.m{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px;text-align:center}
+.m b{display:block;font-size:19px;color:#fff;font-variant-numeric:tabular-nums}.m span{font-size:11px;color:var(--mut)}
+.m.na{opacity:.5}
+.legend{display:flex;flex-wrap:wrap;gap:12px;font-size:11px;color:var(--mut);margin-top:8px}
+.legend i{display:inline-block;width:12px;height:3px;vertical-align:middle;margin-right:4px;border-radius:2px}
+.actions{display:flex;flex-wrap:wrap;gap:7px}
+button{border:0;border-radius:10px;padding:10px 13px;font-weight:700;font-size:13px;color:#fff;background:#0284c7;cursor:pointer;transition:transform .08s ease,opacity .15s ease}
+button:active{transform:scale(.97)}
+.sec{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.7px;color:var(--mut);margin-bottom:7px}
+.exports a{color:var(--acc);font-size:12px;margin-right:12px;text-decoration:none}
 table{width:100%;font-size:12px;border-collapse:collapse}
-td,th{padding:3px 4px;border-bottom:1px solid #333;text-align:left}
-.flash{animation:fl .5s 8}
-@keyframes fl{0%,100%{opacity:1}50%{opacity:.15}}
-#dot{display:inline-block;width:10px;height:10px;border-radius:5px;background:#b91c1c;margin-right:6px}
-</style></head><body>
-<div style="font-size:12px;color:#9ca3af;margin-bottom:6px"><span id="dot"></span><span id="conn">connecting...</span></div>
-<div class="card" id="banner"><h2>Waiting for RA6E2...</h2></div>
-<div class="grid" id="metrics"></div>
-<div class="card" style="margin-top:10px">
-<svg id="plot" viewBox="0 0 320 175" style="width:100%;background:#0a0a0a;border-radius:6px"></svg>
+th,td{padding:6px 5px;border-bottom:1px solid var(--line);text-align:left}
+th{color:var(--mut);font-weight:600}
+.flash{animation:fl .45s 8}
+@keyframes fl{0%,100%{opacity:1}50%{opacity:.22}}
+</style></head><body><div class="wrap">
+  <div class="topbar">
+    <div><span class="dot" id="dot"></span><span id="conn">Connecting...</span></div>
+    <div class="exports">
+      <a href="/api/export/telemetry">Telemetry CSV</a>
+      <a href="/api/export/audit">Audit CSV</a>
+    </div>
+  </div>
+
+  <div class="card hero" id="banner">
+    <div class="badges">
+      <span class="badge" id="srcBadge">WAITING</span>
+      <span class="badge" id="gateBadge">-</span>
+    </div>
+    <h2 id="stTitle">Waiting for RA6E2...</h2>
+    <div id="stAdv" style="font-size:13px;color:#cbd5e1">Connect bridge or start serial_bridge.py to stream telemetry.</div>
+    <div class="alertbar" id="detAlerts"></div>
+  </div>
+
+  <div class="grid" id="metrics"></div>
+
+  <div class="card">
+    <div class="sec">I-V Curve &amp; Baseline Deviation</div>
+    <svg id="plot" viewBox="0 0 360 190" style="width:100%;background:#050811;border:1px solid var(--line);border-radius:12px"></svg>
+    <div class="legend">
+      <span><i style="background:#4ade80"></i>Base</span>
+      <span><i style="background:#f59e0b"></i>Before</span>
+      <span><i style="background:#38bdf8"></i>After</span>
+      <span><i style="background:#ffffff"></i>Now</span>
+      <span><i style="background:rgba(248,113,113,.75)"></i>Deviation</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="sec">Controls</div>
+    <div class="actions">
+      <button onclick="sendCmd('VERIFY')">Verify Cleaning</button>
+      <button onclick="sendCmd('RESCAN')" style="background:#475569">Rescan</button>
+      <button onclick="sendCmd('COMMISSION')" style="background:#0f766e">Commission</button>
+      <button onclick="sendCmd('TOGGLE_AUTO')" style="background:#7c3aed">Toggle Auto</button>
+      <button onclick="sendCmd('REPLAY')" style="background:#334155">Replay</button>
+      <button id="enb" onclick="enableAlerts()" style="background:#b45309">Enable Alerts</button>
+    </div>
+  </div>
+
+  <div class="card"><div class="sec">Bridge &amp; Automation</div><div id="auto" style="font-size:13px;color:#cbd5e1"></div></div>
+  <div class="card"><div class="sec">Active Ticket</div><div id="ticket" style="font-size:13px">none</div></div>
+  <div class="card"><div class="sec">Ticket Log</div><div style="overflow-x:auto"><table id="log"></table></div></div>
+  <div class="card"><div class="sec">Recent Alerts</div><div id="alerts" style="font-size:12px;color:#cbd5e1">none</div></div>
 </div>
-<div class="card">
-<button onclick="sendCmd('VERIFY')">Verify Cleaning</button>
-<button onclick="sendCmd('RESCAN')" style="background:#475569">Rescan</button>
-<button onclick="sendCmd('COMMISSION')" style="background:#0f766e">Commission</button>
-<button onclick="sendCmd('TOGGLE_AUTO')" style="background:#8b5cf6">Toggle Auto</button>
-<button onclick="sendCmd('REPLAY')" style="background:#6b7280">Replay</button>
-<button id="enb" onclick="enableAlerts()" style="background:#b45309">Enable alerts</button>
-</div>
-<div class="card" id="auto"></div>
-<div class="card"><b>Active ticket</b><div id="ticket">none</div></div>
-<div class="card"><b>Ticket log</b>
-<table id="log"></table></div>
-<div class="card"><b>Recent alerts</b><div id="alerts" style="font-size:12px"></div></div>
 <script>
-var COL={HEALTHY:'#15803d',SOILING_SUSPECTED:'#b45309',DEW_RISK_HOLD:'#1d4ed8',SHADE_DETECTED:'#52525b',SERIES_RESISTANCE:'#b91c1c',WIRING_OR_LOAD_FAULT:'#b91c1c',UNCERTAIN:'#6b7280'};
-var GCOL={IDLE:'#166534',ALLOW:'#b45309',HOLD:'#1d4ed8',REFUSE:'#b91c1c'};
+var COL={HEALTHY:'#16a34a',SOILING_SUSPECTED:'#d97706',DEW_RISK_HOLD:'#2563eb',SHADE_DETECTED:'#52525b',PROLONGED_SHADE:'#3f3f46',SERIES_RESISTANCE:'#dc2626',WIRING_OR_LOAD_FAULT:'#dc2626',UNCERTAIN:'#475569'};
+var GCOL={IDLE:'#15803d',ALLOW:'#b45309',HOLD:'#1d4ed8',REFUSE:'#b91c1c'};
 var SRC={real:'LIVE MEASURED',mock:'SIMULATED - MOCK',replay:'SIMULATED - REPLAY'};
 var lastAlert=null, actx=null;
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
-function fx(v,d){return (v===undefined||v===null||v==='')?'-':(typeof v==='number'?v.toFixed(d):v);}
+function fx(v,d){return (v===undefined||v===null||v===''||Number.isNaN(Number(v)))?'-':Number(v).toFixed(d);}
 function tone(delay){
   setTimeout(function(){
     if(!actx)return;
     var o=actx.createOscillator(),g=actx.createGain();
-    o.type='square';o.frequency.value=880;g.gain.value=0.2;
-    o.connect(g);g.connect(actx.destination);o.start();o.stop(actx.currentTime+0.3);
+    o.type='square';o.frequency.value=880;g.gain.value=0.18;
+    o.connect(g);g.connect(actx.destination);o.start();o.stop(actx.currentTime+0.25);
   },delay);
 }
 function enableAlerts(){
   try{actx=new (window.AudioContext||window.webkitAudioContext)();}catch(e){}
   tone(0);
-  if(navigator.vibrate)navigator.vibrate(150);
-  document.getElementById('enb').innerText='Alerts ON';
-  document.getElementById('enb').style.background='#15803d';
+  if(navigator.vibrate)navigator.vibrate(120);
+  var b=document.getElementById('enb');b.innerText='Alerts ON';b.style.background='#15803d';
 }
 function alarm(){
-  if(navigator.vibrate)navigator.vibrate([300,120,300,120,300]);
-  tone(0);tone(450);
+  if(navigator.vibrate)navigator.vibrate([250,100,250]);
+  tone(0);tone(380);
   var b=document.getElementById('banner');
   b.classList.remove('flash');void b.offsetWidth;b.classList.add('flash');
 }
 async function sendCmd(cmd){
   try{await fetch('/api/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:cmd})});}catch(e){}
 }
-function poly(c,col,mv,mi){
-  if(!c)return '';
-  var pts=c.v_mv.map(function(v,i){return ((v/mv)*285+28).toFixed(1)+','+(145-(c.i_ma[i]/mi)*130).toFixed(1);}).join(' ');
-  return '<polyline fill="none" stroke="'+col+'" stroke-width="2" points="'+pts+'"/>';
+function validCurve(c){return c&&Array.isArray(c.v_mv)&&Array.isArray(c.i_ma)&&c.v_mv.length&&c.v_mv.length===c.i_ma.length;}
+function poly(c,col,mv,mi,dash){
+  if(!validCurve(c))return '';
+  var pts=c.v_mv.map(function(v,i){
+    var x=38+(Number(v)/mv)*304;
+    var y=156-(Number(c.i_ma[i])/mi)*136;
+    return x.toFixed(1)+','+y.toFixed(1);
+  }).join(' ');
+  return '<polyline fill="none" stroke="'+col+'" stroke-width="2.2" '+(dash?'stroke-dasharray="4 3" ':'')+'points="'+pts+'"/>';
+}
+function deviationBand(base,cur,mv,mi){
+  if(!validCurve(base)||!validCurve(cur))return '';
+  var n=Math.min(base.v_mv.length,cur.v_mv.length);
+  var top=[],bot=[];
+  for(var i=0;i<n;i++){
+    var x=(38+(Number(base.v_mv[i])/mv)*304).toFixed(1);
+    var yb=(156-(Number(base.i_ma[i])/mi)*136).toFixed(1);
+    var yc=(156-(Number(cur.i_ma[i])/mi)*136).toFixed(1);
+    top.push(x+','+yb); bot.unshift(x+','+yc);
+  }
+  return '<polygon fill="rgba(248,113,113,.24)" points="'+top.concat(bot).join(' ')+'"/>';
 }
 function render(d){
-  var s=d.status,a=d.automation;
-  document.getElementById('dot').style.background=a.mqtt_connected?'#15803d':'#b45309';
-  document.getElementById('conn').innerText=a.mqtt_connected?'API ok | MQTT connected':'API ok | MQTT disconnected';
-  if(lastAlert===null){lastAlert=a.last_alert_id;}
-  else if(a.last_alert_id>lastAlert){lastAlert=a.last_alert_id;alarm();}
+  var s=d.status,a=d.automation||{};
+  var dot=document.getElementById('dot');
+  var dotCol=a.mqtt_connected?'#22c55e':'#f59e0b';
+  dot.style.background=dotCol;dot.style.color=dotCol;
+  document.getElementById('conn').innerText=a.mqtt_connected?'Bridge online | MQTT connected':'Bridge online | MQTT disconnected';
+  if(lastAlert===null){lastAlert=a.last_alert_id||0;}
+  else if((a.last_alert_id||0)>lastAlert){lastAlert=a.last_alert_id;alarm();}
+
+  var det=d.active_alerts||[];
+  document.getElementById('detAlerts').innerHTML=det.length
+    ? det.map(function(x){return '<span class="pill '+esc(x.tone||'warn')+'">'+esc(x.label)+'</span>';}).join('')
+    : '<span class="pill ok">NO SHADOW / DROP ALERT</span>';
+
   if(s){
     var src=s.source||'real';
-    var b=document.getElementById('banner');
-    b.style.background=COL[s.st]||'#333';
-    b.innerHTML='<span class="badge '+src+'">'+(SRC[src]||esc(src))+'</span>'+
-      '<span class="badge" style="background:'+(GCOL[s.gate]||'#444')+'">'+esc(s.gate)+'</span>'+
-      '<h2>'+esc(s.st)+'</h2><div>'+esc(s.adv)+'</div>';
-    var items=[['Power mW',fx(s.p_mw,0)],['Loss %',fx(s.loss_pct,1)],['Confidence',fx(s.conf,2)],
-      ['Ref ratio',fx(s.ref_r,2)],['LDR ratio',fx(s.ldr_r,2)],['Mismatch %',fx(s.mis_pct,1)],
-      ['Panel C',fx(s.tp_c,1)],['Ambient C',fx(s.ta_c,1)],['RH %',fx(s.rh,0)],
-      ['Dew margin C',fx(s.dm_c,1)],['Sweep ms',fx(s.sw_ms,0)],['Offset mA',fx(s.az_ma,2)]];
-    document.getElementById('metrics').innerHTML=items.map(function(x){
-      return '<div class="m"><b>'+x[1]+'</b><span>'+x[0]+'</span></div>';}).join('');
+    var banner=document.getElementById('banner');
+    banner.style.borderLeftColor=COL[s.st]||'#38bdf8';
+    var sb=document.getElementById('srcBadge');
+    sb.className='badge '+(src==='real'?'real':'');
+    sb.innerText=SRC[src]||src;
+    var gb=document.getElementById('gateBadge');
+    gb.style.background=GCOL[s.gate]||'#475569';
+    gb.innerText=s.gate||'-';
+    document.getElementById('stTitle').innerText=s.st||'UNKNOWN';
+    document.getElementById('stAdv').innerText=s.adv||'';
+
+    var tiles=[
+      ['Power mW',fx(s.p_mw,0),false],['Loss %',fx(s.loss_pct,1),false],['Confidence',fx(s.conf,2),false],
+      ['Panel C',fx(s.tp_c,1),false],['RH %',fx(s.rh,0),false],['LDR ratio',fx(s.ldr_r,2),false],
+      ['Sweep ms',fx(s.sw_ms,0),false],['Offset mA',fx(s.az_ma,2),false],['Ambient C','N/A',true],
+      ['Dew margin','N/A',true],['Mismatch %','N/A',true],['Ref ratio','N/A',true]
+    ];
+    document.getElementById('metrics').innerHTML=tiles.map(function(x){
+      return '<div class="m'+(x[2]?' na':'')+'"><b>'+x[1]+'</b><span>'+x[0]+'</span></div>';
+    }).join('');
   }
-  var cs=[d.curves.base,d.curves.before,d.curves.after,d.curves.cur].filter(Boolean);
+
+  var curves=d.curves||{};
+  var cs=[curves.base,curves.before,curves.after,curves.cur].filter(validCurve);
   var mv=1,mi=1;
-  cs.forEach(function(c){c.v_mv.forEach(function(v){if(v>mv)mv=v;});c.i_ma.forEach(function(v){if(v>mi)mi=v;});});
-  mv*=1.05;mi*=1.1;
+  cs.forEach(function(c){
+    c.v_mv.forEach(function(v){if(Number(v)>mv)mv=Number(v);});
+    c.i_ma.forEach(function(v){if(Number(v)>mi)mi=Number(v);});
+  });
+  mv*=1.05;mi*=1.12;
   document.getElementById('plot').innerHTML=
-    '<line x1="28" y1="145" x2="313" y2="145" stroke="#444"/><line x1="28" y1="10" x2="28" y2="145" stroke="#444"/>'+
-    '<text x="30" y="158" fill="#888" font-size="9">0 - '+(mv/1000).toFixed(1)+' V</text>'+
-    '<text x="2" y="14" fill="#888" font-size="9">'+Math.round(mi)+'</text>'+
-    poly(d.curves.base,'#4ade80',mv,mi)+poly(d.curves.before,'#f59e0b',mv,mi)+
-    poly(d.curves.after,'#38bdf8',mv,mi)+poly(d.curves.cur,'#ffffff',mv,mi)+
-    '<text x="160" y="171" fill="#4ade80" font-size="9">base</text>'+
-    '<text x="190" y="171" fill="#f59e0b" font-size="9">before</text>'+
-    '<text x="228" y="171" fill="#38bdf8" font-size="9">after</text>'+
-    '<text x="260" y="171" fill="#fff" font-size="9">now</text>';
-  document.getElementById('auto').innerText='Auto: '+(a.auto_mode?'ON (dry-run)':'OFF')+
-    ' | Avoided cleans: '+a.avoided_dispatches+' | MQTT saved: '+a.msgs_saved+
-    (a.replaying?' | REPLAY RUNNING':'')+' | '+a.last_event;
+    '<line x1="38" y1="156" x2="344" y2="156" stroke="#334155"/>'+
+    '<line x1="38" y1="16" x2="38" y2="156" stroke="#334155"/>'+
+    deviationBand(curves.base,curves.cur,mv,mi)+
+    poly(curves.base,'#4ade80',mv,mi,true)+
+    poly(curves.before,'#f59e0b',mv,mi,false)+
+    poly(curves.after,'#38bdf8',mv,mi,false)+
+    poly(curves.cur,'#ffffff',mv,mi,false)+
+    '<text x="40" y="174" fill="#94a3b8" font-size="10">0 - '+(mv/1000).toFixed(2)+' V</text>'+
+    '<text x="6" y="24" fill="#94a3b8" font-size="10">'+Math.round(mi)+'mA</text>';
+
+  document.getElementById('auto').innerText=
+    'Auto: '+(a.auto_mode?'ON (dry-run)':'OFF')+
+    ' | Avoided cleans: '+(a.avoided_dispatches||0)+
+    ' | MQTT saved: '+(a.msgs_saved||0)+
+    (a.replaying?' | REPLAY RUNNING':'')+
+    ' | '+(a.last_event||'');
   var t=d.active_ticket;
   document.getElementById('ticket').innerText=t?(t.id+' opened '+t.opened_at+' at '+t.pb_mw+' mW'):'none';
-  document.getElementById('log').innerHTML='<tr><th>Time</th><th>Event</th><th>Before</th><th>After</th><th>Rec %</th><th>Result</th><th>Src</th></tr>'+
-    d.history.map(function(h){
+  document.getElementById('log').innerHTML=
+    '<tr><th>Time</th><th>Event</th><th>Before</th><th>After</th><th>Rec %</th><th>Result</th><th>Src</th></tr>'+
+    (d.history||[]).map(function(h){
       return '<tr><td>'+esc(h.ts)+'</td><td>'+esc(h.event)+'</td><td>'+esc(h.pb_mw)+'</td><td>'+esc(h.pa_mw)+
-      '</td><td>'+esc(h.recovery_pct)+'</td><td>'+esc(h.result)+'</td><td>'+esc(h.source)+'</td></tr>';}).join('');
+      '</td><td>'+esc(h.recovery_pct)+'</td><td>'+esc(h.result)+'</td><td>'+esc(h.source)+'</td></tr>';
+    }).join('');
   document.getElementById('alerts').innerHTML=(d.alerts||[]).map(function(x){
-    return '<div>['+esc(x.level)+'] '+esc(x.text)+'</div>';}).join('')||'none';
+    return '<div>['+esc(x.level)+'] '+esc(x.text)+'</div>';
+  }).join('')||'none';
 }
 async function tick(){
   try{
     var r=await fetch('/api/state');
     render(await r.json());
   }catch(e){
-    document.getElementById('dot').style.background='#b91c1c';
+    var dot=document.getElementById('dot');
+    dot.style.background='#ef4444';dot.style.color='#ef4444';
     document.getElementById('conn').innerText='API unreachable - check laptop IP / hotspot';
   }
 }
