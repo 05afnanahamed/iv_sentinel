@@ -1,0 +1,38 @@
+name: flutter_apk
+on:
+  push:
+    paths:
+      - 'flutter_app/**'
+      - '.github/workflows/flutter_apk.yml'
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: flutter_app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Generate Android project if missing
+        run: |
+          if [ ! -f android/app/src/main/AndroidManifest.xml ]; then
+            flutter create --platforms=android --project-name ivsentinel_app /tmp/gen
+            cp -r /tmp/gen/android ./android
+            M=android/app/src/main/AndroidManifest.xml
+            sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.VIBRATE"/>\n    <application android:usesCleartextTraffic="true"#' "$M"
+            sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/; s/minSdkVersion flutter.minSdkVersion/minSdkVersion 24/' android/app/build.gradle*
+          fi
+      - run: flutter pub get
+      - run: flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ivsentinel-apk
+          path: flutter_app/build/app/outputs/flutter-apk/app-release.apk
