@@ -3,3 +3,4 @@ ts,ticket_id,event,pb_mw,pa_mw,recovery_pct,result,note,source
 22:33:39,T-3419,AUTO_OPEN,284,0,0.0,,Confirmed dry soiling,mock
 22:40:52,T-3852,AUTO_OPEN,284,0,0.0,,Confirmed dry soiling,mock
 08:27:41,T-9061,AUTO_OPEN,284,0,0.0,,Confirmed dry soiling,mock
+08:52:30,T-0550,AUTO_OPEN,284,0,0.0,,Confirmed dry soiling,mock
