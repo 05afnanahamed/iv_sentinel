@@ -1,0 +1,24 @@
+name: build_exe
+on:
+  push:
+    paths:
+      - 'launcher.py'
+      - 'app.py'
+      - 'db.py'
+      - 'alerts.py'
+      - '.github/workflows/build_exe.yml'
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install flask paho-mqtt pyserial amqtt pyinstaller
+      - run: pyinstaller --onefile --name IVSentinel --collect-all amqtt --copy-metadata amqtt --hidden-import=auth_anonymous launcher.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IVSentinel-exe
+          path: dist/IVSentinel.exe
