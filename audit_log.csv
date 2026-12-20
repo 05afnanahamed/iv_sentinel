@@ -4,3 +4,7 @@ ts,ticket_id,event,pb_mw,pa_mw,recovery_pct,result,note,source
 22:40:52,T-3852,AUTO_OPEN,284,0,0.0,,Confirmed dry soiling,mock
 08:27:41,T-9061,AUTO_OPEN,284,0,0.0,,Confirmed dry soiling,mock
 08:52:30,T-0550,AUTO_OPEN,284,0,0.0,,Confirmed dry soiling,mock
+10:01:18,T-4678,AUTO_OPEN,284,0,0.0,,Confirmed dry soiling,mock
+22:01:48,T-4678,AUTO_CLOSE,284,421,48.2,MAINTENANCE_VERIFIED,Panel cleaned. Power recovered +48.2% (verified).,mock
+22:01:56,T-7916,AUTO_OPEN,284,0,0.0,,Confirmed dry soiling,mock
+22:01:56,T-7916,AUTO_HOOK,284,0,0.0,,Would trigger Phase 2 wiper relay,mock
